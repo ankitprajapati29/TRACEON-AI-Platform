@@ -15,3 +15,5 @@ PyTorch, Hugging Face, Whisper, Neo4j, PostgreSQL.
 
 ## AI Policy
 Local-first AI. No external AI API dependency.
+
+<!-- Repository documentation refresh -->
