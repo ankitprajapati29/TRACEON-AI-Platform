@@ -418,6 +418,76 @@ const isHttpsUrl = (result: any): boolean | null => {
    APP
 ========================================== */
 
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
+
+const getUrlProviderData = (result: any, providerName: string) => {
+  // Normalize API response shapes without changing scan logic.
+  const payload =
+    result?.result ??
+    result?.data?.result ??
+    result?.data ??
+    result ??
+    {};
+
+  const security = payload?.security_analysis ?? {};
+  const moduleResults =
+    payload?.module_results ?? security?.module_results ?? {};
+
+  const reputation =
+    moduleResults?.phase_3_5_reputation?.data ?? {};
+
+  const moduleProvider = reputation?.modules?.[providerName] ?? {};
+  const intelligenceProvider =
+    reputation?.external_intelligence?.providers?.[providerName] ??
+    payload?.external_intelligence?.providers?.[providerName] ??
+    {};
+
+  const explicitProvider =
+    payload?.security_providers?.[providerName] ?? {};
+
+  const provider = {
+    ...moduleProvider,
+    ...intelligenceProvider,
+    ...explicitProvider,
+  };
+
+  if (!provider.status) {
+    if (provider.threat_match === true) {
+      provider.status = "threat_found";
+    } else if (provider.available === true) {
+      provider.status = "no_match";
+    } else if (provider.available === false) {
+      provider.status = "unavailable";
+    }
+  }
+
+  return provider;
+};
+
+const getProviderStatusLabel = (provider: any): string => {
+  const status = String(provider?.status ?? "unknown").toLowerCase();
+
+  if (status === "threat_found") return "THREAT DETECTED";
+  if (status === "no_match") return "NO THREAT FOUND";
+  if (status === "pending") return "ANALYZING";
+  if (status === "completed") return "COMPLETED";
+  if (status === "not_configured") return "NOT CONFIGURED";
+  if (status === "unavailable" || status === "http_error") {
+    return "UNAVAILABLE";
+  }
+
+  return status.replace(/_/g, " ").toUpperCase();
+};
+
+const getMonotonicRiskLevel = (score: number): string => {
+  if (score >= 95) return "CRITICAL";
+  if (score >= 60) return "HIGH";
+  if (score >= 40) return "MEDIUM";
+  return "LOW";
+};
+
 function App() {
   const [activeType, setActiveType] =
     useState<ScanType>("message");
@@ -431,14 +501,106 @@ function App() {
 
   // Backend states
   const [loading, setLoading] = useState(false);
+  // Silent background pre-analysis request cache
+  const preflightRequestRef = useRef<{
+    key: string;
+    promise: Promise<Response>;
+  } | null>(null);
+
   const [scanResult, setScanResult] = useState<any>(null);
   const [voiceLoading, setVoiceLoading] = useState(false);
   const [voicePlaying, setVoicePlaying] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  // Background voice preparation and one-result audio cache.
+  const preparedVoiceRef = useRef<{ key: string; url: string } | null>(null);
+  const voicePromiseRef = useRef<{ key: string; promise: Promise<string> } | null>(null);
+
+  const buildAnalysisSpeechText = (result: any, type: ScanType) => {
+    const level = getRiskLevel(result);
+    const score = getRiskScore(result);
+    const findings = getReasons(result).slice(0, 3);
+    const action = getRecommendation(result, type);
+
+    return [
+      "Welcome to TRACEON AI.",
+      `Your ${type} security analysis is complete.`,
+      `Risk level: ${level}.`,
+      score !== null ? `Risk score: ${score} out of 100.` : "",
+      findings.length
+        ? `Detected findings: ${findings.join(". ")}.`
+        : "No specific reasons were returned.",
+      `Recommended action: ${action}`,
+      "Thank you for using TRACEON AI."
+    ].filter(Boolean).join(" ");
+  };
+
+  const prepareVoiceAudio = (speechText: string, key: string): Promise<string> => {
+    if (preparedVoiceRef.current?.key === key) {
+      return Promise.resolve(preparedVoiceRef.current.url);
+    }
+
+    if (voicePromiseRef.current?.key === key) {
+      return voicePromiseRef.current.promise;
+    }
+
+    const promise = (async () => {
+      const response = await fetch(
+        `${API_BASE_URL}/api/v1/voice/speak`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: speechText, lang: "en" })
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error("Voice generation failed.");
+      }
+
+      const audioBlob = await response.blob();
+      const audioUrl = URL.createObjectURL(audioBlob);
+
+      const previous = preparedVoiceRef.current;
+      if (
+        previous &&
+        previous.url !== audioUrl &&
+        audioRef.current?.src !== previous.url
+      ) {
+        URL.revokeObjectURL(previous.url);
+      }
+
+      preparedVoiceRef.current = { key, url: audioUrl };
+      return audioUrl;
+    })().finally(() => {
+      if (voicePromiseRef.current?.key === key) {
+        voicePromiseRef.current = null;
+      }
+    });
+
+    voicePromiseRef.current = { key, promise };
+    return promise;
+  };
+
+  // Start generating narration as soon as a scan result becomes available.
+  useEffect(() => {
+    if (!scanResult) return;
+
+    const speechText = buildAnalysisSpeechText(scanResult, activeType);
+    const key = `${activeType}:${speechText}`;
+
+    void prepareVoiceAudio(speechText, key).catch((error) => {
+      console.warn("Background voice preparation failed:", error);
+    });
+  }, [scanResult, activeType]);
+
+
   // VirusTotal states
   const [virusTotalResult, setVirusTotalResult] = useState<any>(null);
-  const [virusTotalLoading, setVirusTotalLoading] = useState(false);
+  const [, setVirusTotalLoading] = useState(false);
+  const virusTotalPollingRef = useRef(false);
+  const virusTotalSubmissionRef = useRef(false);
+  const completedScanKeyRef = useRef<string | null>(null);
   const [, setVirusTotalAttempts] = useState(0);
 
 const [messageVirusTotalResults, setMessageVirusTotalResults] = useState<any[]>([]);
@@ -447,6 +609,10 @@ const [messageVirusTotalStatus, setMessageVirusTotalStatus] = useState("idle");
 const [messageVirusTotalLoading, setMessageVirusTotalLoading] = useState(false);
 
 const messageVirusTotalPollingRef = useRef(false);
+
+const [messageJobId, setMessageJobId] = useState("");
+const [messageReputationResults, setMessageReputationResults] = useState<any[]>([]);
+const [messageReputationStatus, setMessageReputationStatus] = useState("idle");
 
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -465,47 +631,23 @@ const messageVirusTotalPollingRef = useRef(false);
       return;
     }
 
-    const level = getRiskLevel(scanResult);
-    const score = getRiskScore(scanResult);
-    const findings = getReasons(scanResult).slice(0, 3);
-    const action = getRecommendation(scanResult, activeType);
-
-    const speechText = [
-      "Welcome to TRACEON AI.",
-      `Your ${activeType} security analysis is complete.`,
-      `Risk level: ${level}.`,
-      score !== null ? `Risk score: ${score} out of 100.` : "",
-      findings.length
-        ? `Detected findings: ${findings.join(". ")}.`
-        : "No specific reasons were returned.",
-      `Recommended action: ${action}`,
-      "Thank you for using TRACEON AI."
-    ].filter(Boolean).join(" ");
+    const speechText = buildAnalysisSpeechText(scanResult, activeType);
+    const key = `${activeType}:${speechText}`;
 
     try {
       setVoiceLoading(true);
 
-      const response = await fetch(
-        "https://traceon-ai-api-8byt.onrender.com/api/v1/voice/speak",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: speechText, lang: "en" })
-        }
-      );
-
-      if (!response.ok) throw new Error("Voice generation failed.");
-
-      const audioBlob = await response.blob();
-      const audioUrl = URL.createObjectURL(audioBlob);
+      // Reuse the background-generated audio whenever it is ready.
+      const audioUrl = await prepareVoiceAudio(speechText, key);
       const audio = new Audio(audioUrl);
 
       audioRef.current = audio;
 
       const cleanup = () => {
         setVoicePlaying(false);
-        URL.revokeObjectURL(audioUrl);
-        audioRef.current = null;
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+        }
       };
 
       audio.onended = cleanup;
@@ -562,6 +704,9 @@ const messageVirusTotalPollingRef = useRef(false);
     setScanResult(null);
     setVirusTotalResult(null);
     setVirusTotalAttempts(0);
+    setMessageVirusTotalResults([]);
+    setMessageVirusTotalUrls([]);
+    setMessageVirusTotalStatus("idle");
 
     if (isFileMode && !file && !input.trim()) {
       setNotice(
@@ -622,6 +767,71 @@ const messageVirusTotalPollingRef = useRef(false);
 
     setLoading(true);
 
+    const scanInputSnapshot = input.trim();
+    const scanTypeSnapshot = activeType;
+
+    // Start VirusTotal independently from TRACEON AI.
+    if (scanTypeSnapshot === "url") {
+      virusTotalSubmissionRef.current = true;
+
+      setVirusTotalResult({
+        success: true,
+        provider: "VirusTotal",
+        status: "pending",
+        message: "VirusTotal analysis is starting...",
+      });
+
+      void (async () => {
+        try {
+          const vtResponse = await fetch(
+            `${API_BASE_URL}/api/v1/virustotal/scan`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ url: scanInputSnapshot }),
+            }
+          );
+
+          const vtData = await vtResponse.json();
+
+          if (!vtResponse.ok || vtData.success === false) {
+            throw new Error(
+              vtData.detail ||
+              vtData.message ||
+              "VirusTotal submission failed."
+            );
+          }
+
+          if (
+            input.trim() === scanInputSnapshot &&
+            activeType === scanTypeSnapshot
+          ) {
+            setVirusTotalResult(
+              vtData.result ?? vtData.data ?? vtData
+            );
+          }
+        } catch (error) {
+          console.error("VirusTotal submission error:", error);
+
+          if (
+            input.trim() === scanInputSnapshot &&
+            activeType === scanTypeSnapshot
+          ) {
+            setVirusTotalResult({
+              success: false,
+              provider: "VirusTotal",
+              status: "error",
+              message: error instanceof Error
+                ? error.message
+                : "VirusTotal is temporarily unavailable.",
+            });
+          }
+        } finally {
+          virusTotalSubmissionRef.current = false;
+        }
+      })();
+    }
+
     try {
       let endpoint = "";
       let payload: Record<string, string> = {};
@@ -629,7 +839,7 @@ const messageVirusTotalPollingRef = useRef(false);
       // MESSAGE SCAN
       if (activeType === "message") {
         endpoint =
-          "https://traceon-ai-api-8byt.onrender.com/api/v1/scan/message";
+          `${API_BASE_URL}/api/v1/scan/message`;
 
         payload = {
           message: input.trim(),
@@ -639,22 +849,32 @@ const messageVirusTotalPollingRef = useRef(false);
       // URL SCAN
       else if (activeType === "url") {
         endpoint =
-          "https://traceon-ai-api-8byt.onrender.com/api/v1/scan/url";
+          `${API_BASE_URL}/api/v1/scan/url`;
 
         payload = {
           url: input.trim(),
         };
       }
 
-      // API REQUEST
+      // API REQUEST: reuse silent pre-analysis when available
       let response: Response;
 
-      if (isApkScan && file) {
+      const requestKey = `${activeType}:${input.trim()}`;
+      const preparedRequest = preflightRequestRef.current;
+
+      if (
+        !isApkScan &&
+        preparedRequest &&
+        preparedRequest.key === requestKey
+      ) {
+        response = await preparedRequest.promise;
+        preflightRequestRef.current = null;
+      } else if (isApkScan && file) {
         const formData = new FormData();
         formData.append("file", file);
 
         response = await fetch(
-          "https://traceon-ai-api-8byt.onrender.com/api/v1/scan/apk",
+          `${API_BASE_URL}/api/v1/scan/apk`,
           {
             method: "POST",
             body: formData,
@@ -706,55 +926,52 @@ const messageVirusTotalPollingRef = useRef(false);
         throw new Error("Invalid response received from TRACEON API.");
       }
 
+      // Ignore stale results if the user changed the input or scanner.
+      if (
+        input.trim() !== scanInputSnapshot ||
+        activeType !== scanTypeSnapshot
+      ) {
+        return;
+      }
+
       // SAVE RESULT
       setScanResult(resultData);
+      completedScanKeyRef.current =
+        `${scanTypeSnapshot}:${scanInputSnapshot}`;
       setNotice("");
 
-      // VIRUSTOTAL SUBMISSION (URL ONLY)
-      if (activeType === "url") {
-        void (async () => {
-          try {
-            const vtResponse = await fetch(
-              "https://traceon-ai-api-8byt.onrender.com/api/v1/virustotal/scan",
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                  url: input.trim(),
-                }),
-              }
-            );
+      // Initialize Message reputation and VirusTotal state.
+      if (activeType === "message") {
+        setMessageJobId(typeof data.job_id === "string" ? data.job_id : "");
 
-            const vtData = await vtResponse.json();
+        const reputation = data.reputation_intelligence ?? {};
+        setMessageReputationStatus(String(reputation.status ?? "pending"));
+        setMessageReputationResults(
+          Array.isArray(reputation.results) ? reputation.results : []
+        );
 
-            if (!vtResponse.ok || vtData.success === false) {
-              throw new Error(
-                vtData.detail ||
-                vtData.message ||
-                "VirusTotal submission failed."
-              );
-            }
+        const messageVT = data.virustotal ?? {};
+        const initialResults = Array.isArray(messageVT.results)
+          ? messageVT.results
+          : [];
 
-            setVirusTotalResult(
-              vtData.result ?? vtData.data ?? vtData
-            );
-          } catch (vtError) {
-            console.error("VirusTotal submission error:", vtError);
+        const initialUrls = initialResults
+          .map((item: any) => item?.url)
+          .filter(
+            (url: any): url is string =>
+              typeof url === "string" && url.trim().length > 0
+          );
 
-            setVirusTotalResult({
-              success: false,
-              provider: "VirusTotal",
-              status: "error",
-              message:
-                vtError instanceof Error
-                  ? vtError.message
-                  : "VirusTotal is temporarily unavailable.",
-            });
-          }
-        })();
+        setMessageVirusTotalResults(initialResults);
+        setMessageVirusTotalUrls(initialUrls);
+        setMessageVirusTotalStatus(
+          String(
+            messageVT.status ||
+            (initialUrls.length > 0 ? "pending" : "not_applicable")
+          )
+        );
       }
+
     } catch (error) {
       console.error("TRACEON API Error:", error);
 
@@ -769,6 +986,58 @@ const messageVirusTotalPollingRef = useRef(false);
       setLoading(false);
     }
   };
+
+  // SILENT BACKGROUND PRE-ANALYSIS FOR MESSAGE + URL
+  useEffect(() => {
+    const value = input.trim();
+
+    if (
+      (activeType !== "message" && activeType !== "url") ||
+      !value ||
+      loading
+    ) {
+      preflightRequestRef.current = null;
+      return;
+    }
+
+    const scanType = activeType;
+    const scanKey = `${scanType}:${value}`;
+
+    // Do not automatically re-analyze an already completed input.
+    if (completedScanKeyRef.current === scanKey) return;
+
+    // Do not duplicate an already prepared request.
+    if (preflightRequestRef.current?.key === scanKey) return;
+
+    preflightRequestRef.current = null;
+
+    const timer = setTimeout(() => {
+      const endpoint =
+        scanType === "message"
+          ? `${API_BASE_URL}/api/v1/scan/message`
+          : `${API_BASE_URL}/api/v1/scan/url`;
+
+      const payload =
+        scanType === "message"
+          ? { message: value }
+          : { url: value };
+
+      const promise = fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+
+      preflightRequestRef.current = {
+        key: scanKey,
+        promise,
+      };
+    }, 200);
+
+    return () => clearTimeout(timer);
+  }, [input, activeType, loading]);
 
   // MESSAGE SCANNER VIRUSTOTAL POLLING
 const checkMessageVirusTotal = async () => {
@@ -786,7 +1055,7 @@ const checkMessageVirusTotal = async () => {
 
   try {
     const response = await fetch(
-      "https://traceon-ai-api-8byt.onrender.com/api/v1/virustotal/message/poll",
+      `${API_BASE_URL}/api/v1/virustotal/message/poll`,
       {
         method: "POST",
         headers: {
@@ -902,123 +1171,158 @@ const checkMessageVirusTotal = async () => {
 };
 
 const checkVirusTotal = async () => {
-    if (virusTotalLoading || !input.trim()) return;
+  if (
+    virusTotalPollingRef.current ||
+    virusTotalSubmissionRef.current ||
+    !input.trim() ||
+    !scanResult
+  ) return;
 
-    setVirusTotalLoading(true);
+  virusTotalPollingRef.current = true;
+  setVirusTotalLoading(true);
 
-    try {
-      const response = await fetch(
-        "https://traceon-ai-api-8byt.onrender.com/api/v1/virustotal/poll",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            url: input.trim(),
-            traceon_score: scanResult?.risk_score ?? 0,
-          }),
-        }
-      );
-
-      const data = await response.json();
-
-      const vtMessage = String(
-        data.result?.message ?? data.message ?? ""
-      );
-
-      if (
-        data.result?.status === "pending" &&
-        /rate.?limit|daily.?limit|quota|request limit|authentication|permission|unavailable/i.test(vtMessage)
-      ) {
-        setVirusTotalResult({
-          ...(data.result || {}),
-          success: false,
-          status: "error",
-          message: vtMessage,
-        });
-        return;
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/v1/virustotal/poll`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: input.trim(),
+          traceon_score:
+            scanResult?.original_traceon_risk_score ??
+            scanResult?.risk_score ??
+            0,
+        }),
       }
+    );
 
-      if (!response.ok || data.success === false) {
-        throw new Error(
-          data.detail ||
-          data.message ||
-          "Unable to retrieve VirusTotal result."
-        );
-      }
+    const data = await response.json();
 
-      const combined = data.combined_risk;
-
-      if (combined && data.result?.status === "completed") {
-        const finalScore =
-          data.final_risk_score ?? combined.combined_risk_score;
-
-        const finalLevel =
-          data.final_risk_level ?? combined.risk_level;
-
-        setScanResult((previous: any) => {
-          if (!previous) return previous;
-
-          return {
-            ...previous,
-            risk_score: finalScore,
-            risk_level: finalLevel,
-
-            ...(previous.risk_assessment
-              ? {
-                  risk_assessment: {
-                    ...previous.risk_assessment,
-                    risk_score: finalScore,
-                    score: finalScore,
-                    risk_level: finalLevel,
-                    level: finalLevel,
-                  },
-                }
-              : {}),
-
-            ...(previous.assessment
-              ? {
-                  assessment: {
-                    ...previous.assessment,
-                    risk_score: finalScore,
-                    score: finalScore,
-                    risk_level: finalLevel,
-                    level: finalLevel,
-                  },
-                }
-              : {}),
-
-            original_traceon_risk_score:
-              combined.original_traceon_score,
-            combined_risk: combined,
-          };
-        });
-      }
-
-      setVirusTotalResult(
-        data.result ?? data.data ?? data
+    if (!response.ok || data.success === false) {
+      throw new Error(
+        data.detail || data.message ||
+        "Unable to retrieve VirusTotal result."
       );
-    } catch (error) {
-      console.error("VirusTotal polling error:", error);
-
-      setVirusTotalResult((previous: any) => ({
-        ...(previous || {}),
-        success: false,
-        status: "error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "VirusTotal polling failed.",
-      }));
-    } finally {
-      setVirusTotalLoading(false);
     }
-  };
+
+    const result = data.result ?? data.data ?? data;
+
+    if (result.status === "pending") {
+      // Keep pending during quota cooldown.
+      // Backend blocks outbound requests until quota is available.
+      setVirusTotalResult({
+        ...result,
+        success: true,
+        status: "pending",
+      });
+      return;
+    }
+
+    const combined = data.combined_risk;
+
+    if (combined && result.status === "completed") {
+      const score = Number(
+        data.final_risk_score ?? combined.combined_risk_score
+      );
+
+      if (!Number.isFinite(score)) {
+        throw new Error("Invalid combined risk score received.");
+      }
+
+      const finalScore = Math.max(0, Math.min(100, score));
+
+      const finalLevel = String(
+        data.final_risk_level ??
+        combined.risk_level ??
+        getMonotonicRiskLevel(finalScore)
+      ).toUpperCase();
+
+      const recommendation =
+        finalLevel === "CRITICAL" || finalLevel === "HIGH"
+          ? "High-risk indicators detected. Avoid visiting this URL."
+          : finalLevel === "MEDIUM"
+            ? "Suspicious indicators identified. Verify this URL before proceeding."
+            : "No significant threat indicators were identified by the available checks.";
+
+      setScanResult((previous: any) => {
+        if (!previous) return previous;
+
+        return {
+          ...previous,
+          risk_score: finalScore,
+          risk_level: finalLevel,
+          recommendation,
+
+          ...(previous.risk_assessment
+            ? {
+                risk_assessment: {
+                  ...previous.risk_assessment,
+                  risk_score: finalScore,
+                  score: finalScore,
+                  risk_level: finalLevel,
+                  level: finalLevel,
+                  recommendation,
+                },
+              }
+            : {}),
+
+          ...(previous.assessment
+            ? {
+                assessment: {
+                  ...previous.assessment,
+                  risk_score: finalScore,
+                  score: finalScore,
+                  risk_level: finalLevel,
+                  level: finalLevel,
+                },
+              }
+            : {}),
+
+          original_traceon_risk_score:
+            previous.original_traceon_risk_score ??
+            previous.risk_score,
+
+          combined_risk: {
+            ...combined,
+            combined_risk_score: finalScore,
+            risk_level: finalLevel,
+          },
+        };
+      });
+    }
+
+    setVirusTotalResult(result);
+
+  } catch (error) {
+    console.error("VirusTotal polling error:", error);
+
+    setVirusTotalResult((previous: any) => ({
+      ...(previous || {}),
+      success: false,
+      status: "error",
+      message:
+        error instanceof Error
+          ? error.message
+          : "VirusTotal polling failed.",
+    }));
+
+  } finally {
+    virusTotalPollingRef.current = false;
+    setVirusTotalLoading(false);
+  }
+};
 
   // AUTOMATIC VIRUSTOTAL POLLING
   useEffect(() => {
-    if (activeType !== "url" || virusTotalResult?.status !== "pending") return;
+    if (
+      activeType !== "url" ||
+      virusTotalResult?.status !== "pending" ||
+      !scanResult ||
+      virusTotalSubmissionRef.current
+    ) {
+      return;
+    }
 
     void checkVirusTotal();
 
@@ -1027,8 +1331,100 @@ const checkVirusTotal = async () => {
     }, 5000);
 
     return () => window.clearInterval(timer);
-  }, [activeType, virusTotalResult?.status]);
+  }, [
+    activeType,
+    virusTotalResult?.status,
+    scanResult?.risk_score,
+  ]);
+
   // AUTOMATIC MESSAGE VIRUSTOTAL POLLING
+useEffect(() => {
+  if (!messageJobId || activeType !== "message") return;
+
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const poll = async () => {
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/v1/scan/message/status/${encodeURIComponent(messageJobId)}`
+      );
+
+      if (!response.ok) throw new Error(`Status request failed: ${response.status}`);
+
+      const data = await response.json();
+      const reputation = data.reputation_intelligence ?? {};
+
+      if (cancelled) return;
+
+      setMessageReputationStatus(String(reputation.status ?? "unknown"));
+      setMessageReputationResults(
+        Array.isArray(reputation.results) ? reputation.results : []
+      );
+
+      const domainAge = data.domain_age ?? {};
+      const domainAgeResults = Array.isArray(domainAge.results)
+        ? domainAge.results
+        : [];
+
+      if (domainAgeResults.length > 0) {
+        setScanResult((previous: any) => {
+          if (!previous) return previous;
+
+          const ageByUrl = new Map(
+            domainAgeResults.map((item: any) => [
+              String(item.url ?? "").trim(),
+              item,
+            ])
+          );
+
+          const update = (value: any): any => {
+            if (Array.isArray(value)) return value.map(update);
+            if (!value || typeof value !== "object") return value;
+
+            const url = String(
+              value.original_url ?? value.url ?? value.normalized_url ?? ""
+            ).trim();
+
+            const age = ageByUrl.get(url);
+            const result = Object.fromEntries(
+              Object.entries(value).map(([key, child]) => [
+                key,
+                update(child),
+              ])
+            );
+
+            if (age && Object.prototype.hasOwnProperty.call(value, "domain_age")) {
+              result.domain_age = age;
+            }
+
+            return result;
+          };
+
+          return update(previous);
+        });
+      }
+
+      const reputationDone = [
+        "completed", "not_applicable", "unavailable", "failed"
+      ].includes(String(reputation.status ?? "").toLowerCase());
+if (reputationDone) return;
+    } catch (error) {
+      if (cancelled) return;
+      console.warn("Message reputation polling retry:", error);
+    }
+
+    if (!cancelled) timer = setTimeout(poll, 2500);
+  };
+
+  void poll();
+
+  return () => {
+    cancelled = true;
+    if (timer) clearTimeout(timer);
+  };
+}, [messageJobId, activeType]);
+
 useEffect(() => {
   if (
     activeType !== "message" ||
@@ -1530,7 +1926,17 @@ const resetScanner = () => {
                           </div>
                         </div>
 
-                        {/* SCANNED URL */}
+                        
+{/* RECOMMENDATION */}
+                        <div className={`professional-recommendation ${riskTone}`}>
+                          <div className="recommendation-title">
+                            <ShieldCheck size={17} />
+                            Recommended action
+                          </div>
+
+                          <p>{recommendation}</p>
+                        </div>
+{/* SCANNED URL */}
                         <div className="professional-findings url-scanned-address">
                           <div className="result-section-label">
                             <Globe size={15} />
@@ -1570,10 +1976,12 @@ const resetScanner = () => {
                                 DOMAIN AGE
                               </span>
                               <strong>
-                                {getDomainAgeText(scanResult) ||
-                                  (getDomainAgeDays(scanResult) !== null
-                                    ? `${getDomainAgeDays(scanResult)} days`
-                                    : "Unavailable")}
+                                {getDomainAgeData(scanResult)?.status === "pending"
+                                  ? "Checking..."
+                                  : getDomainAgeText(scanResult) ||
+                                    (getDomainAgeDays(scanResult) !== null
+                                      ? `${getDomainAgeDays(scanResult)} days`
+                                      : "Unavailable")}
                               </strong>
                             </div>
 
@@ -1582,7 +1990,9 @@ const resetScanner = () => {
                                 REGISTERED ON
                               </span>
                               <strong>
-                                {getDomainRegistrationDate(scanResult) || "Unavailable"}
+                                {getDomainAgeData(scanResult)?.status === "pending"
+                                  ? "Checking..."
+                                  : getDomainRegistrationDate(scanResult) || "Unavailable"}
                               </strong>
                             </div>
 
@@ -1727,6 +2137,80 @@ const resetScanner = () => {
                           </div>
                         )}
 
+                        {/* UNIFIED THREAT INTELLIGENCE NETWORK */}
+                        {activeType === "url" && (() => {
+                          const urlhaus = getUrlProviderData(scanResult, "urlhaus");
+                          const google = getUrlProviderData(scanResult, "google_safe_browsing");
+                          const vt = virusTotalResult ?? getUrlProviderData(scanResult, "virustotal");
+
+                          const statusClass = (provider: any) => {
+                            const status = String(provider?.status ?? "unknown").toLowerCase();
+                            if (status === "threat_found") return "threat";
+                            if (status === "no_match" || status === "completed") return "clean";
+                            if (status === "pending") return "pending";
+                            return "unavailable";
+                          };
+
+                          return (
+                            <section className="professional-findings ti-triangle-network">
+                              <div className="result-section-label">
+                                <ShieldCheck size={16} />
+                                THREAT INTELLIGENCE
+                              </div>
+
+                              <div className="ti-triangle-layout">
+                                <div className="ti-triangle-lines" aria-hidden="true">
+                                  <span className="ti-line ti-line-left" />
+                                  <span className="ti-line ti-line-right" />
+                                  <span className="ti-line ti-line-bottom" />
+                                </div>
+
+                                <div className="ti-provider ti-provider-urlhaus">
+                                  <span className={`ti-node-indicator ${statusClass(urlhaus)}`} />
+                                  <strong>URLhaus</strong>
+                                  <small>URL INTEL</small>
+                                  <span className={`ti-provider-status ${statusClass(urlhaus)}`}>
+                                    {getProviderStatusLabel(urlhaus)}
+                                  </span>
+                                </div>
+
+                                <div className="ti-provider ti-provider-google">
+                                  <span className={`ti-node-indicator ${statusClass(google)}`} />
+                                  <strong>Google</strong>
+                                  <small>SAFE BROWSING</small>
+                                  <span className={`ti-provider-status ${statusClass(google)}`}>
+                                    {getProviderStatusLabel(google)}
+                                  </span>
+                                </div>
+
+                                <div className="ti-provider ti-provider-vt">
+                                  <span className={`ti-node-indicator ${statusClass(vt)}`} />
+                                  <strong>VirusTotal</strong>
+                                  <small>REPUTATION</small>
+                                  <span className={`ti-provider-status ${statusClass(vt)}`}>
+                                    {getProviderStatusLabel(vt)}
+                                  </span>
+                                </div>
+
+                                <div className="ti-triangle-core">
+                                  <ShieldCheck size={25} />
+                                  <strong>TRACEON AI</strong>
+                                  <small>THREAT ANALYSIS CORE</small>
+                                </div>
+                              </div>
+
+                              <div className="ti-network-legend">
+                                <span><i className="completed" /> Completed</span>
+                                <span><i className="analyzing" /> Analyzing</span>
+                                <span><i className="pending" /> Pending / Unavailable</span>
+                              </div>
+
+                              <p className="professional-empty">
+                                TRACEON AI performs the primary risk assessment. External providers supply supplementary threat intelligence.
+                              </p>
+                            </section>
+                          );
+                        })()}
                         {/* RISK BREAKDOWN */}
                         {getUrlReasons(scanResult).length > 0 && (
                           <div className="professional-findings">
@@ -1791,9 +2275,9 @@ const resetScanner = () => {
                                         <p className="professional-empty">
                                           Status: {String(item.status || "unknown").toUpperCase()}
                                           {item.status === "completed"
-                                            ? ` Ã‚Â· Malicious: ${stats.malicious ?? 0} Ã‚Â· Suspicious: ${stats.suspicious ?? 0} Ã‚Â· Harmless: ${stats.harmless ?? 0} Ã‚Â· Undetected: ${stats.undetected ?? 0}`
+                                            ? ` ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Malicious: ${stats.malicious ?? 0} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Suspicious: ${stats.suspicious ?? 0} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Harmless: ${stats.harmless ?? 0} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Undetected: ${stats.undetected ?? 0}`
                                             : item.error || item.result?.message
-                                              ? ` Ã‚Â· ${item.error || item.result.message}`
+                                              ? ` ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· ${item.error || item.result.message}`
                                               : ""}
                                         </p>
                                       </div>
@@ -1816,15 +2300,6 @@ const resetScanner = () => {
                             )}
                           </div>
                         )}
-                        {/* RECOMMENDATION */}
-                        <div className={`professional-recommendation ${riskTone}`}>
-                          <div className="recommendation-title">
-                            <ShieldCheck size={17} />
-                            Recommended action
-                          </div>
-
-                          <p>{recommendation}</p>
-                        </div>
 
                         {/* DISCLAIMER */}
                         <div className="result-disclaimer">
@@ -1891,10 +2366,26 @@ const resetScanner = () => {
                                 </div>
                               </div>
 
-                              <div className="apk-view-grid"><details name="apk-view" className="professional-findings apk-view-card mt-4">
+                              
+{/* RECOMMENDATION */}
+                              <div className={`professional-recommendation ${riskTone}`}>
+                                <div className="recommendation-title">
+                                  <ShieldCheck size={17} />
+                                  Recommended action
+                                </div>
+                                <p>
+                                  {assessment.risk_level === "HIGH"
+                                    ? "Treat this APK as potentially risky. Avoid installing it until its indicators have been manually reviewed."
+                                    : assessment.risk_level === "MEDIUM"
+                                      ? "Review the detected permissions, manifest components and DEX indicators before installing."
+                                      : "No strong configured indicators were detected. This static result does not guarantee that the APK is safe."}
+                                </p>
+                              </div>
+
+<div className="apk-view-grid"><details name="apk-view" className="professional-findings apk-view-card mt-4">
                                 <summary className="result-section-label" style={{ cursor: "pointer" }}>
                                   <ShieldCheck size={15} />
-                                  Simple View â€” Understand This App
+                                  Simple View ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Understand This App
                                 </summary>
                               {/* APK INFORMATION */}
                               <div className="professional-findings">
@@ -1971,7 +2462,7 @@ const resetScanner = () => {
                                         <div className="min-w-0">
                                           <strong className="break-all">{permission}</strong>
                                           <p>{explanations[permission] ?? "Declared permission; purpose not explained by the current scanner."}</p>
-                                          <p>Declared â€” actual usage not verified.</p>
+                                          <p>Declared ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â actual usage not verified.</p>
                                         </div>
                                       </div>
                                     );
@@ -1986,7 +2477,7 @@ const resetScanner = () => {
                                       <div className="min-w-0">
                                         <strong className="break-all">{String(item.id ?? item.type ?? "Security indicator").replace(/_/g, " ")}</strong>
                                         <p>{item.description ?? "No description available."}</p>
-                                        <p>Severity: {item.severity ?? "UNKNOWN"} Â· Static indicator; actual behavior not verified.</p>
+                                        <p>Severity: {item.severity ?? "UNKNOWN"} ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Static indicator; actual behavior not verified.</p>
                                       </div>
                                     </div>
                                   )) : <p className="professional-empty">No configured indicators detected.</p>}
@@ -2018,7 +2509,7 @@ const resetScanner = () => {
                               <details name="apk-view" className="professional-findings apk-view-card mt-4">
                                 <summary className="result-section-label" style={{ cursor: "pointer" }}>
                                   <FileSearch size={15} />
-                                  Technical View â€” Complete Scan Evidence
+                                  Technical View ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Complete Scan Evidence
                                 </summary>
                                 <p className="professional-empty">
                                   Detailed technical scan results and evidence.
@@ -2041,7 +2532,7 @@ const resetScanner = () => {
                                           <strong className="break-all">{item.id ?? item.type ?? "Security indicator"}</strong>
                                           <p>{item.description ?? "No description available."}</p>
                                           <p className="break-all">
-                                            Severity: {item.severity ?? "UNKNOWN"} Ã‚Â· Score: {item.score ?? 0}
+                                            Severity: {item.severity ?? "UNKNOWN"} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· Score: {item.score ?? 0}
                                           </p>
                                           {item.evidence != null && (
                                             <p className="break-all">
@@ -2144,8 +2635,8 @@ const resetScanner = () => {
                                         <div className="min-w-0">
                                           <strong className="break-all">{component.name ?? "Unnamed component"}</strong>
                                           <p>
-                                            Type: {component.component_type ?? "Unknown"} Ã‚Â·
-                                            Exported: {component.exported ? "Yes" : "No"} Ã‚Â·
+                                            Type: {component.component_type ?? "Unknown"} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·
+                                            Exported: {component.exported ? "Yes" : "No"} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·
                                             Intent filters: {component.intent_filter_count ?? 0}
                                           </p>
                                           {component.permission && (
@@ -2248,7 +2739,7 @@ const resetScanner = () => {
 
                                   {warnings.map((warning: string, index: number) => (
                                     <p className="professional-empty" key={`${warning}-${index}`}>
-                                      Ã¢â‚¬Â¢ {warning}
+                                      ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ {warning}
                                     </p>
                                   ))}
 
@@ -2257,21 +2748,6 @@ const resetScanner = () => {
                                   </p>
                                 </div>
                               )}
-
-                              {/* RECOMMENDATION */}
-                              <div className={`professional-recommendation ${riskTone}`}>
-                                <div className="recommendation-title">
-                                  <ShieldCheck size={17} />
-                                  Recommended action
-                                </div>
-                                <p>
-                                  {assessment.risk_level === "HIGH"
-                                    ? "Treat this APK as potentially risky. Avoid installing it until its indicators have been manually reviewed."
-                                    : assessment.risk_level === "MEDIUM"
-                                      ? "Review the detected permissions, manifest components and DEX indicators before installing."
-                                      : "No strong configured indicators were detected. This static result does not guarantee that the APK is safe."}
-                                </p>
-                              </div>
 
                               <div className="result-disclaimer">
                                 <Info size={14} />
@@ -2330,7 +2806,17 @@ const resetScanner = () => {
                           </div>
                         </div>
 
-                        {/* DETECTED ANALYSIS */}
+                        
+{/* RECOMMENDATION */}
+                        <div className={`professional-recommendation ${riskTone}`}>
+                          <div className="recommendation-title">
+                            <ShieldCheck size={17} />
+                            Recommended action
+                          </div>
+
+                          <p>{recommendation}</p>
+                        </div>
+{/* DETECTED ANALYSIS */}
                         <div className="professional-findings">
                           <div className="result-section-label">
                             <Activity size={15} />
@@ -2423,6 +2909,129 @@ const resetScanner = () => {
                             </p>
                           )}
                         </div>
+                        {/* MESSAGE THREAT INTELLIGENCE NETWORK */}
+                        {(() => {
+                          const messageVT = {
+                            status:
+                              messageVirusTotalStatus === "completed" ? "completed" :
+                              messageVirusTotalStatus === "pending" ? "pending" :
+                              messageVirusTotalStatus === "unavailable" ? "unavailable" :
+                              messageVirusTotalStatus === "not_applicable" ? "not_configured" :
+                              "unknown"
+                          };
+
+                          const statusClass = (provider: any) => {
+                            const status = String(provider?.status ?? "unknown").toLowerCase();
+                            if (status === "threat_found") return "threat";
+                            if (status === "no_match" || status === "completed") return "clean";
+                            if (status === "pending") return "pending";
+                            return "unavailable";
+                          };
+
+                          return (
+                            <section className="professional-findings ti-triangle-network">
+                              <div className="result-section-label">
+                                <ShieldCheck size={16} />
+                                THREAT INTELLIGENCE
+                              </div>
+
+                              <div className="ti-triangle-layout">
+                                <div className="ti-triangle-lines" aria-hidden="true">
+                                  <span className="ti-line ti-line-left" />
+                                  <span className="ti-line ti-line-right" />
+                                  <span className="ti-line ti-line-bottom" />
+                                </div>
+
+                                {(() => {
+                                  const getStatus = (key: string) => {
+                                    const providers = messageReputationResults
+                                      .map((item: any) => item?.[key])
+                                      .filter(Boolean);
+
+                                    const statuses = providers.map((item: any) =>
+                                      String(item?.status ?? "unknown").toLowerCase()
+                                    );
+
+                                    if (statuses.includes("threat_found"))
+                                      return { status: "threat_found" };
+
+                                    if (
+                                      statuses.length &&
+                                      statuses.every((x: string) =>
+                                        ["no_match", "completed"].includes(x)
+                                      )
+                                    ) return { status: "no_match" };
+
+                                    if (statuses.includes("pending") ||
+                                        messageReputationStatus === "pending")
+                                      return { status: "pending" };
+
+                                    if (
+                                      statuses.length &&
+                                      statuses.every((x: string) =>
+                                        ["not_configured", "not_configured_key"].includes(x)
+                                      )
+                                    ) return { status: "not_configured" };
+
+                                    return { status: "unavailable" };
+                                  };
+
+                                  const urlhaus = getStatus("urlhaus");
+                                  const google = getStatus("google_safe_browsing");
+
+                                  return (
+                                    <>
+                                      <div className="ti-provider ti-provider-urlhaus">
+                                        <span className={`ti-node-indicator ${statusClass(urlhaus)}`} />
+                                        <strong>URLhaus</strong>
+                                        <small>URL INTEL</small>
+                                        <span className={`ti-provider-status ${statusClass(urlhaus)}`}>
+                                          {getProviderStatusLabel(urlhaus)}
+                                        </span>
+                                      </div>
+
+                                      <div className="ti-provider ti-provider-google">
+                                        <span className={`ti-node-indicator ${statusClass(google)}`} />
+                                        <strong>Google</strong>
+                                        <small>SAFE BROWSING</small>
+                                        <span className={`ti-provider-status ${statusClass(google)}`}>
+                                          {getProviderStatusLabel(google)}
+                                        </span>
+                                      </div>
+                                    </>
+                                  );
+                                })()}
+
+                                <div className="ti-provider ti-provider-vt">
+                                  <span className={`ti-node-indicator ${statusClass(messageVT)}`} />
+                                  <strong>VirusTotal</strong>
+                                  <small>REPUTATION</small>
+                                  <span className={`ti-provider-status ${statusClass(messageVT)}`}>
+                                    {messageVirusTotalStatus === "idle"
+                                      ? "NOT STARTED"
+                                      : getProviderStatusLabel(messageVT)}
+                                  </span>
+                                </div>
+
+                                <div className="ti-triangle-core">
+                                  <ShieldCheck size={25} />
+                                  <strong>TRACEON AI</strong>
+                                  <small>MESSAGE ANALYSIS CORE</small>
+                                </div>
+                              </div>
+
+                              <div className="ti-network-legend">
+                                <span><i className="completed" /> Completed</span>
+                                <span><i className="analyzing" /> Analyzing</span>
+                                <span><i className="pending" /> Pending / Unavailable</span>
+                              </div>
+
+                              <p className="professional-empty">
+                                TRACEON AI message analysis remains independent. External provider statuses are shown only when their checks are available.
+                              </p>
+                            </section>
+                          );
+                        })()}
                         {/* REASONS */}
                         {reasons.length > 0 && (
                           <div className="professional-findings">
@@ -2446,16 +3055,6 @@ const resetScanner = () => {
                             </div>
                           </div>
                         )}
-
-                        {/* RECOMMENDATION */}
-                        <div className={`professional-recommendation ${riskTone}`}>
-                          <div className="recommendation-title">
-                            <ShieldCheck size={17} />
-                            Recommended action
-                          </div>
-
-                          <p>{recommendation}</p>
-                        </div>
 
                         {/* DISCLAIMER */}
                         <div className="result-disclaimer">
@@ -2648,19 +3247,6 @@ const resetScanner = () => {
 }
 
 export default App;
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

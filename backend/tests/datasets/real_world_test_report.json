@@ -1,11 +1,11 @@
 {
     "dataset": "TRACEON AI Real World Message Dataset",
     "total_cases": 50,
-    "passed": 21,
-    "failed": 29,
+    "passed": 18,
+    "failed": 32,
     "errors": 0,
     "evaluated_cases": 50,
-    "exact_match_rate": 42.0,
+    "exact_match_rate": 36.0,
     "results": [
         {
             "id": "RW001",
@@ -79,9 +79,9 @@
         },
         {
             "id": "RW011",
-            "status": "PASS",
+            "status": "FAIL",
             "expected": "HIGH",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "banking_upi_scam"
         },
         {
@@ -121,9 +121,9 @@
         },
         {
             "id": "RW017",
-            "status": "PASS",
+            "status": "FAIL",
             "expected": "HIGH",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "banking_upi_scam"
         },
         {
@@ -156,9 +156,9 @@
         },
         {
             "id": "RW022",
-            "status": "PASS",
+            "status": "FAIL",
             "expected": "HIGH",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "otp_phishing_scam"
         },
         {
@@ -177,9 +177,9 @@
         },
         {
             "id": "RW025",
-            "status": "FAIL",
+            "status": "PASS",
             "expected": "HIGH",
-            "actual": "MEDIUM",
+            "actual": "HIGH",
             "category": "otp_phishing_scam"
         },
         {
@@ -191,16 +191,16 @@
         },
         {
             "id": "RW027",
-            "status": "PASS",
+            "status": "FAIL",
             "expected": "HIGH",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "otp_phishing_scam"
         },
         {
             "id": "RW028",
-            "status": "PASS",
+            "status": "FAIL",
             "expected": "HIGH",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "otp_phishing_scam"
         },
         {
@@ -289,9 +289,9 @@
         },
         {
             "id": "RW041",
-            "status": "FAIL",
+            "status": "PASS",
             "expected": "LOW",
-            "actual": "REVIEW",
+            "actual": "LOW",
             "category": "discussion_warning"
         },
         {
@@ -319,7 +319,7 @@
             "id": "RW045",
             "status": "FAIL",
             "expected": "LOW",
-            "actual": "HIGH",
+            "actual": "MEDIUM",
             "category": "discussion_warning"
         },
         {

@@ -454,6 +454,12 @@ def poll_url(url: str) -> dict:
     now = time.time()
 
     with _lock:
+        if key in _retry_queue:
+            return _failure(
+                "unavailable",
+                "VirusTotal quota exhausted. Automatic retry is queued.",
+            )
+
         cached = _cache.get(key)
 
         if cached and now - cached["time"] < CACHE_TTL:
@@ -564,6 +570,11 @@ def scan_url(url: str) -> dict:
     )
 
     if error:
+        error_lower = error.lower()
+
+        if "rate limit" in error_lower or "daily virustotal request limit" in error_lower:
+            _enqueue_retry(url)
+
         return _failure(
             "unavailable",
             error,
@@ -613,3 +624,120 @@ def scan_url(url: str) -> dict:
         analysis_id,
         "URL submitted successfully. Analysis is pending.",
     )
+
+
+# =========================================================
+# AUTOMATIC VIRUSTOTAL QUOTA RECOVERY QUEUE
+# =========================================================
+
+RETRY_QUEUE_FILE = Path(__file__).with_name(
+    ".virustotal_retry_queue.json"
+)
+
+_retry_queue: Dict[str, Dict[str, Any]] = {}
+_retry_condition = threading.Condition(_lock)
+
+
+def _load_retry_queue() -> None:
+    global _retry_queue
+
+    with _lock:
+        data = _read_json(RETRY_QUEUE_FILE, {})
+        _retry_queue = {
+            key: value
+            for key, value in data.items()
+            if isinstance(value, dict)
+            and isinstance(value.get("url"), str)
+            and _valid_url(value["url"])
+        }
+
+
+def _enqueue_retry(url: str) -> None:
+    key = _cache_key(url)
+
+    with _retry_condition:
+        if key not in _retry_queue and key not in _pending:
+            _retry_queue[key] = {
+                "url": url,
+                "time": time.time(),
+            }
+            _write_json(RETRY_QUEUE_FILE, _retry_queue)
+
+        _retry_condition.notify_all()
+
+
+def _quota_wait_seconds() -> float:
+    now = time.time()
+
+    try:
+        state = _load_state()
+        today = datetime.now(timezone.utc).date().isoformat()
+
+        if state.get("date") != today:
+            return 0
+
+        if state.get("daily_count", 0) >= MAX_REQUESTS_PER_DAY:
+            tomorrow = datetime.now(timezone.utc).date().toordinal() + 1
+            next_day = datetime.fromordinal(tomorrow)
+            reset = datetime.combine(
+                next_day,
+                datetime.min.time(),
+                tzinfo=timezone.utc,
+            )
+            return max(1, reset.timestamp() - now)
+
+        timestamps = [
+            float(t)
+            for t in state.get("request_times", [])
+            if now - float(t) < 60
+        ]
+
+        if len(timestamps) >= MAX_REQUESTS_PER_MINUTE:
+            return max(1, min(timestamps) + 60 - now)
+
+        return 0
+
+    except Exception:
+        return 60
+
+
+def _virustotal_retry_worker() -> None:
+    while True:
+        try:
+            with _retry_condition:
+                if not _retry_queue:
+                    _retry_condition.wait(timeout=5)
+                    continue
+
+                key = next(iter(_retry_queue))
+                item = _retry_queue.get(key)
+
+            wait_seconds = _quota_wait_seconds()
+
+            if wait_seconds > 0:
+                with _retry_condition:
+                    _retry_condition.wait(
+                        timeout=min(wait_seconds, 30)
+                    )
+                continue
+
+            with _retry_condition:
+                item = _retry_queue.pop(key, None)
+                _write_json(RETRY_QUEUE_FILE, _retry_queue)
+
+            if item:
+                # Existing scan function handles quota reservation.
+                scan_url(item["url"])
+
+        except Exception:
+            time.sleep(5)
+
+
+_load_retry_queue()
+
+threading.Thread(
+    target=_virustotal_retry_worker,
+    name="VirusTotal-Quota-Recovery",
+    daemon=True,
+).start()
+

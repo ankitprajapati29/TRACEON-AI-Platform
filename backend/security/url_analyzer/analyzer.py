@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # SAFETRACE AI - ADVANCED URL SECURITY ANALYZER
 # Integrated Modules | Normalized Findings | Risk Engine
 # ============================================================
@@ -408,6 +408,50 @@ def _traceon_normalize_risk(value):
 # RISK AGGREGATION ENGINE
 # ============================================================
 
+
+
+def _traceon_get_external_provider_matches(module_results):
+    """
+    Return only independently confirmed URLhaus and
+    Google Safe Browsing threat matches.
+
+    VirusTotal evidence is already included in reputation
+    findings and is evaluated separately by the central engine.
+    """
+    reputation = module_results.get("phase_3_5_reputation", {})
+
+    if not isinstance(reputation, dict):
+        return []
+
+    data = reputation.get("data", {})
+    if not isinstance(data, dict):
+        return []
+
+    providers = data.get("modules", {})
+    if not isinstance(providers, dict):
+        return []
+
+    confirmed = []
+
+    for key in ("urlhaus", "google_safe_browsing"):
+        provider = providers.get(key, {})
+
+        if not isinstance(provider, dict):
+            continue
+
+        if (
+            provider.get("status") == "threat_found"
+            and provider.get("threat_match") is True
+        ):
+            confirmed.append({
+                "provider": key,
+                "status": "threat_found",
+                "findings": provider.get("findings", []),
+            })
+
+    return confirmed
+
+
 def _traceon_calculate_risk(module_results):
 
     severity_weights = {
@@ -536,6 +580,13 @@ def _traceon_calculate_risk(module_results):
     findings_map = {}
     module_scores = []
     module_risks = []
+
+    # Confirmed external threat intelligence
+    external_provider_matches = (
+        _traceon_get_external_provider_matches(
+            module_results
+        )
+    )
     suspicious_flags = set()
 
     modules_successful = 0
@@ -714,7 +765,8 @@ def _traceon_calculate_risk(module_results):
                     critical_detected = True
 
     # --------------------------------------------------------
-    # Evidence scoring
+    
+# Evidence scoring
     # --------------------------------------------------------
 
     weighted_values = []
@@ -767,6 +819,17 @@ def _traceon_calculate_risk(module_results):
             total,
             verdict_scores.get(strongest_risk, 0)
         )
+
+    # --------------------------------------------------------
+    # External threat intelligence risk floor
+    # --------------------------------------------------------
+
+    if external_provider_matches:
+        if len(external_provider_matches) >= 2:
+            total = max(total, 95)
+            critical_detected = True
+        else:
+            total = max(total, 85)
 
     final_score = min(
         100,
@@ -889,12 +952,23 @@ def _traceon_security_analysis(url: str):
     }
 
     module_results = {}
+    module_timings = {}
+
+    def _timed_module(name, function, target_url):
+        import time
+        started = time.perf_counter()
+        try:
+            return function(target_url)
+        finally:
+            module_timings[name] = round(
+                time.perf_counter() - started, 3
+            )
 
     # Execute all seven security modules concurrently.
     with ThreadPoolExecutor(max_workers=7) as executor:
 
         futures = {
-            executor.submit(function, url): name
+            executor.submit(_timed_module, name, function, url): name
             for name, function in phase_functions.items()
         }
 
@@ -910,6 +984,30 @@ def _traceon_security_analysis(url: str):
                     "data": None,
                     "error": str(exc),
                 }
+
+    timing_log = (
+        "===== TRACEON MODULE TIMINGS =====`n"
+        + "`n".join(
+            f"{name}: {elapsed}s"
+            for name, elapsed in sorted(
+                module_timings.items(),
+                key=lambda item: item[1],
+                reverse=True
+            )
+        )
+        + "`n==================================`n"
+    )
+
+    print(timing_log, flush=True)
+
+    try:
+        from pathlib import Path
+        log_path = Path(__file__).resolve().parents[2] / "module_timings.log"
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(timing_log)
+            log.flush()
+    except Exception as exc:
+        print(f"TIMING LOG ERROR: {exc}", flush=True)
 
     # Collect module findings.
     all_findings = []
@@ -1036,7 +1134,7 @@ def _traceon_get_domain_age(url: str) -> dict:
 
                 with urllib.request.urlopen(
                     request,
-                    timeout=6,
+                    timeout=5,
                     context=context,
                 ) as response:
 
@@ -1505,21 +1603,16 @@ def analyze_single_url(
         or url
     )
 
-    security_result = (
-        _traceon_security_analysis(
-            security_url
-        )
-    )
+    security_result = _traceon_security_analysis(security_url)
 
-    base_result["security_analysis"] = (
-        security_result
-    )
-
-    base_result["domain_age"] = (
-        _traceon_get_domain_age(
-            security_url
-        )
-    )
+    base_result["security_analysis"] = security_result
+    base_result["domain_age"] = {
+        "status": "pending",
+        "domain": urlparse(security_url).hostname,
+        "registered_on": None,
+        "age_days": None,
+        "age_text": None,
+    }
 
     base_result["risk_score"] = (
         security_result["risk_score"]
@@ -1606,11 +1699,13 @@ def analyze_urls(
             security_result
         )
 
-        url_data["domain_age"] = (
-            _traceon_get_domain_age(
-                normalized_url
-            )
-        )
+        url_data["domain_age"] = {
+            "status": "pending",
+            "domain": normalized_url,
+            "registered_on": None,
+            "age_days": None,
+            "age_text": None,
+        }
 
         url_data["risk_score"] = (
             security_result["risk_score"]
@@ -1705,3 +1800,10 @@ def analyze_urls(
 # ============================================================
 # END SAFETRACE URL ANALYZER
 # ============================================================
+
+
+
+
+
+
+

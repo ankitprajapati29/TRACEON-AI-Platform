@@ -1,4 +1,7 @@
-﻿from contextlib import asynccontextmanager
+﻿from dotenv import load_dotenv
+load_dotenv()
+
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
 from urllib.parse import urlparse
@@ -6,10 +9,11 @@ from io import BytesIO
 
 import logging
 import time
+import threading
 import re
 
 from starlette.concurrency import run_in_threadpool
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
@@ -18,7 +22,7 @@ from pydantic import BaseModel
 from gtts import gTTS
 
 from app.api.v1.router import router as api_router
-from security.url_analyzer.analyzer import analyze_single_url
+from security.url_analyzer.analyzer import analyze_single_url, _traceon_get_domain_age
 
 # =====================================================
 # LOGGING
@@ -30,6 +34,40 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger("TRACEON_AI")
+# =====================================================
+# DOMAIN AGE BACKGROUND JOBS
+# =====================================================
+
+_DOMAIN_AGE_JOBS: dict[str, dict] = {}
+
+
+def _run_domain_age_job(job_id: str, url: str):
+    try:
+        result = _traceon_get_domain_age(url)
+
+        if isinstance(result, dict) and result.get("status") not in ("unavailable", "failed"):
+            _DOMAIN_AGE_JOBS[job_id] = {
+                "status": "completed",
+                "domain_age": result,
+            }
+        else:
+            _DOMAIN_AGE_JOBS[job_id] = {
+                "status": "unavailable",
+                "domain_age": result,
+            }
+
+    except Exception:
+        logger.exception("Domain Age background job failed: %s", job_id)
+        _DOMAIN_AGE_JOBS[job_id] = {
+            "status": "unavailable",
+            "domain_age": {
+                "status": "unavailable",
+                "registered_on": None,
+                "age_days": None,
+                "age_text": None,
+            },
+        }
+
 
 
 # =====================================================
@@ -241,7 +279,7 @@ async def health():
 # =====================================================
 
 @app.post("/api/v1/scan/url", tags=["URL Scanner"])
-async def scan_url(request: URLScanRequest):
+async def scan_url(request: URLScanRequest, background_tasks: BackgroundTasks, response: Response):
 
     url = request.url.strip()
 
@@ -275,7 +313,12 @@ async def scan_url(request: URLScanRequest):
 
     try:
 
+        _api_scan_start = time.perf_counter()
+        _analyzer_start = time.perf_counter()
         analysis = await run_in_threadpool(analyze_single_url, url)
+        response.headers["X-Analyzer-Time"] = f"{time.perf_counter() - _analyzer_start:.4f}"
+
+        print(f"TRACEON API TIMING | analyzer={time.perf_counter() - _api_scan_start:.3f}s", flush=True)
 
         if not isinstance(analysis, dict):
 
@@ -306,7 +349,30 @@ async def scan_url(request: URLScanRequest):
         }
 
     # -------------------------------------------------
-    # EXTRACT SECURITY ASSESSMENT
+        # -------------------------------------------------
+    # START NON-BLOCKING DOMAIN AGE LOOKUP
+    # -------------------------------------------------
+
+    domain_age_job_id = str(uuid4())
+    _DOMAIN_AGE_JOBS[domain_age_job_id] = {
+        "status": "pending",
+        "domain_age": {
+            "status": "pending",
+            "domain": parsed.hostname,
+            "registered_on": None,
+            "age_days": None,
+            "age_text": None,
+        },
+    }
+
+    threading.Thread(
+        target=_run_domain_age_job,
+        args=(domain_age_job_id, url),
+        daemon=True,
+        name=f"traceon-domain-age-{domain_age_job_id[:8]}",
+    ).start()
+
+    # -------------------------------------------------# EXTRACT SECURITY ASSESSMENT
     # -------------------------------------------------
 
     security_analysis = analysis.get("security_analysis", {})
@@ -376,6 +442,48 @@ async def scan_url(request: URLScanRequest):
     # RESULT
     # -------------------------------------------------
 
+    # Explicit external provider status for frontend.
+    reputation_wrapper = module_results.get("phase_3_5_reputation", {})
+    if not isinstance(reputation_wrapper, dict):
+        reputation_wrapper = {}
+
+    reputation_data = reputation_wrapper.get("data", {})
+    if not isinstance(reputation_data, dict):
+        reputation_data = {}
+
+    provider_modules = reputation_data.get("modules", {})
+    if not isinstance(provider_modules, dict):
+        provider_modules = {}
+
+    security_providers = {}
+
+    for provider_name in ("virustotal", "urlhaus", "google_safe_browsing"):
+        provider_data = provider_modules.get(provider_name)
+
+        if not isinstance(provider_data, dict):
+            continue
+
+        status = provider_data.get("status")
+        available = provider_data.get("available")
+        threat_match = provider_data.get("threat_match")
+
+        if not status:
+            if threat_match is True:
+                status = "threat_found"
+            elif available is True:
+                status = "no_match"
+            elif available is False:
+                status = "unavailable"
+            else:
+                status = "unknown"
+
+        security_providers[provider_name] = {
+            "status": status,
+            "available": available,
+            "threat_match": threat_match,
+            "message": provider_data.get("message"),
+        }
+
     result = {
         "scan_type": "url",
 
@@ -401,16 +509,7 @@ async def scan_url(request: URLScanRequest):
             parsed.hostname,
         ),
 
-        "domain_age": analysis.get(
-            "domain_age",
-            {
-                "status": "unavailable",
-                "domain": None,
-                "registered_on": None,
-                "age_days": None,
-                "age_text": None
-            }
-        ),
+        "domain_age": _DOMAIN_AGE_JOBS[domain_age_job_id]["domain_age"],
 
         "is_valid": analysis.get(
             "is_valid",
@@ -454,6 +553,8 @@ async def scan_url(request: URLScanRequest):
 
         "module_results": module_results,
 
+        "security_providers": security_providers,
+
         "modules_successful": modules_successful,
 
         "modules_failed": modules_failed,
@@ -464,7 +565,30 @@ async def scan_url(request: URLScanRequest):
     return {
         "success": True,
         "result": result,
-}
+        "domain_age_job_id": domain_age_job_id,
+    }
+
+
+# =====================================================
+# DOMAIN AGE STATUS
+# =====================================================
+
+@app.get("/api/v1/scan/url/domain-age/{job_id}", tags=["URL Scanner"])
+async def get_domain_age_status(job_id: str):
+    job = _DOMAIN_AGE_JOBS.get(job_id)
+
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail="Domain Age job not found.",
+        )
+
+    return {
+        "success": True,
+        "job_id": job_id,
+        "status": job["status"],
+        "domain_age": job["domain_age"],
+    }
 
 
 # =====================================================
@@ -537,5 +661,4 @@ async def speak_text(request: VoiceRequest):
             status_code=502,
             detail="Voice generation failed. Please try again."
         )
-
 

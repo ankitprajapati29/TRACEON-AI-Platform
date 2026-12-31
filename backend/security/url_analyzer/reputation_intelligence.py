@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # SAFETRACE AI - ADVANCED REPUTATION INTELLIGENCE ENGINE
 # Version 5.0
 # Threat Intelligence | VirusTotal | Phishing | Risk Analysis
@@ -1183,6 +1183,68 @@ def calculate_reputation_risk(
 # MAIN REPUTATION ANALYZER
 # ============================================================
 
+def _sanitize_output(value):
+    """Convert nested output into JSON-safe Python values."""
+    import json
+    from datetime import date, datetime
+    from pathlib import Path as FilePath
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, dict):
+        return {
+            str(key): _sanitize_output(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_output(item) for item in value]
+
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+
+    if isinstance(value, FilePath):
+        return str(value)
+
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _unique(items):
+    """
+    Remove duplicate values while preserving their original order.
+    Supports strings, dictionaries, lists and other JSON-like values.
+    """
+    import json
+
+    if not isinstance(items, (list, tuple)):
+        return []
+
+    result = []
+    seen = set()
+
+    for item in items:
+        try:
+            key = json.dumps(
+                item,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            )
+        except (TypeError, ValueError):
+            key = repr(item)
+
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+
+    return result
+
+
 def analyze_url_reputation(
     url: str,
     feed_path: str = DEFAULT_FEED_PATH
@@ -1287,31 +1349,25 @@ def analyze_url_reputation(
         # VirusTotal intelligence
         # ----------------------------------------------------
 
-        try:
-
-            vt_result = scan_url(normalized_url)
-
-            if not isinstance(vt_result, dict):
-
-                vt_result = {
-                    "success": False,
-                    "status": "invalid_response",
-                    "available": False
-                }
-
-        except Exception as error:
-
-            LOGGER.warning(
-                "VirusTotal scan unavailable: %s",
-                error
-            )
-
-            vt_result = {
-                "success": False,
-                "status": "unavailable",
-                "available": False,
-                "error": str(error)
-            }
+        # VirusTotal runs through the independent background
+        # submission/polling workflow in the API layer.
+        # Do not block TRACEON's primary reputation analysis.
+        vt_result = {
+            "success": True,
+            "provider": "VirusTotal",
+            "status": "deferred",
+            "available": False,
+            "message": (
+                "VirusTotal analysis is handled independently "
+                "by the background submission and polling workflow."
+            ),
+            "statistics": {
+                "malicious": 0,
+                "suspicious": 0,
+                "harmless": 0,
+                "undetected": 0,
+            },
+        }
 
         modules["virustotal"] = {
             **vt_result,
@@ -1496,5 +1552,491 @@ def analyze_multiple_reputations(
 
 
 # ============================================================
-# END SAFETRACE ADVANCED REPUTATION INTELLIGENCE
+# TRACEON AI - URLHAUS + GOOGLE SAFE BROWSING INTEGRATION
+# External Threat Intelligence Layer
+# ============================================================
+
+import os as _ti_os
+import json as _ti_json
+import time as _ti_time
+import urllib.parse as _ti_parse
+import urllib.request as _ti_request
+import urllib.error as _ti_error
+from concurrent.futures import ThreadPoolExecutor as _TIExecutor
+from threading import RLock as _TILock
+
+
+# Preserve existing local reputation implementation.
+_traceon_local_reputation = analyze_url_reputation
+
+_TI_URLHAUS_ENDPOINT = "https://urlhaus-api.abuse.ch/v1/url/"
+_TI_GOOGLE_ENDPOINT = (
+    "https://safebrowsing.googleapis.com/v4/"
+    "threatMatches:find"
+)
+
+_TI_TIMEOUT = 3
+_TI_CACHE_TTL = 120
+_TI_CACHE = {}
+_TI_LOCK = _TILock()
+
+
+def _ti_cache_get(key):
+    with _TI_LOCK:
+        item = _TI_CACHE.get(key)
+
+        if not item:
+            return None
+
+        if item["expires"] < _ti_time.time():
+            _TI_CACHE.pop(key, None)
+            return None
+
+        return dict(item["data"])
+
+
+def _ti_cache_set(key, data):
+    with _TI_LOCK:
+        _TI_CACHE[key] = {
+            "expires": _ti_time.time() + _TI_CACHE_TTL,
+            "data": dict(data),
+        }
+
+
+def _ti_http_post(url, data, headers=None):
+    body = _ti_json.dumps(data).encode("utf-8")
+
+    request = _ti_request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "TRACEON-AI/1.0",
+            **(headers or {}),
+        },
+        method="POST",
+    )
+
+    with _ti_request.urlopen(
+        request,
+        timeout=_TI_TIMEOUT,
+    ) as response:
+        return _ti_json.loads(
+            response.read(2 * 1024 * 1024).decode("utf-8")
+        )
+
+
+def _ti_urlhaus_check(url):
+    api_key = _ti_os.getenv("URLHAUS_AUTH_KEY", "").strip()
+
+    if not api_key:
+        return {
+            "provider": "URLhaus",
+            "available": False,
+            "status": "not_configured",
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+    cache_key = "urlhaus:" + url
+    cached = _ti_cache_get(cache_key)
+
+    if cached is not None:
+        cached["cache_hit"] = True
+        return cached
+
+    try:
+        body = _ti_parse.urlencode({
+            "url": url,
+        }).encode("utf-8")
+
+        request = _ti_request.Request(
+            _TI_URLHAUS_ENDPOINT,
+            data=body,
+            headers={
+                "Auth-Key": api_key,
+                "User-Agent": "TRACEON-AI/1.0",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+
+        import ssl
+        import certifi
+
+        ssl_context = ssl.create_default_context(
+            cafile=certifi.where()
+        )
+
+        with _ti_request.urlopen(
+            request,
+            timeout=_TI_TIMEOUT,
+            context=ssl_context,
+        ) as response:
+            payload = _ti_json.loads(
+                response.read(1024 * 1024).decode("utf-8")
+            )
+
+        query_status = payload.get("query_status", "unknown")
+
+        matched = query_status == "ok"
+
+        result = {
+            "provider": "URLhaus",
+            "available": True,
+            "status": (
+                "threat_found"
+                if matched
+                else "no_match"
+                if query_status == "no_results"
+                else "provider_response"
+            ),
+            "query_status": query_status,
+            "threat_match": matched,
+            "threat": payload.get("threat") if matched else None,
+            "url_status": payload.get("url_status") if matched else None,
+            "date_added": payload.get("date_added") if matched else None,
+            "tags": payload.get("tags", []) if matched else [],
+            "indicators": (
+                ["urlhaus_malware_url_match"]
+                if matched else []
+            ),
+            "findings": (
+                [{
+                    "type": "URLHAUS_MALWARE_URL_MATCH",
+                    "severity": "HIGH",
+                    "description": (
+                        "URLhaus reports this URL as a known "
+                        "malware-distribution URL."
+                    ),
+                    "source": "URLhaus",
+                }]
+                if matched else []
+            ),
+        }
+
+        if query_status in {"ok", "no_results"}:
+            _ti_cache_set(cache_key, result)
+
+        return result
+
+    except _ti_error.HTTPError as exc:
+        return {
+            "provider": "URLhaus",
+            "available": False,
+            "status": "http_error",
+            "http_status": exc.code,
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+    except Exception as exc:
+        LOGGER.warning(
+            "URLhaus lookup failed | Error: %s | Details: %s",
+            type(exc).__name__,
+            str(exc)[:250],
+        )
+        return {
+            "provider": "URLhaus",
+            "available": False,
+            "status": "unavailable",
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+
+def _ti_google_safe_browsing_check(url):
+    api_key = _ti_os.getenv(
+        "GOOGLE_SAFE_BROWSING_API_KEY",
+        "",
+    ).strip()
+
+    if not api_key:
+        return {
+            "provider": "Google Safe Browsing",
+            "available": False,
+            "status": "not_configured",
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+    cache_key = "google_safe_browsing:" + url
+    cached = _ti_cache_get(cache_key)
+
+    if cached is not None:
+        cached["cache_hit"] = True
+        return cached
+
+    endpoint = (
+        _TI_GOOGLE_ENDPOINT
+        + "?key="
+        + _ti_parse.quote(api_key, safe="")
+    )
+
+    request_body = {
+        "client": {
+            "clientId": "traceon-ai",
+            "clientVersion": "1.0.0",
+        },
+        "threatInfo": {
+            "threatTypes": [
+                "MALWARE",
+                "SOCIAL_ENGINEERING",
+                "UNWANTED_SOFTWARE",
+                "POTENTIALLY_HARMFUL_APPLICATION",
+            ],
+            "platformTypes": [
+                "ANY_PLATFORM",
+            ],
+            "threatEntryTypes": [
+                "URL",
+            ],
+            "threatEntries": [
+                {"url": url},
+            ],
+        },
+    }
+
+    try:
+        payload = _ti_http_post(
+            endpoint,
+            request_body,
+        )
+
+        matches = payload.get("matches", [])
+        matched = bool(matches)
+
+        threat_types = sorted({
+            str(item.get("threatType", "UNKNOWN"))
+            for item in matches
+            if isinstance(item, dict)
+        })
+
+        result = {
+            "provider": "Google Safe Browsing",
+            "available": True,
+            "status": (
+                "threat_found"
+                if matched
+                else "no_match"
+            ),
+            "threat_match": matched,
+            "threat_types": threat_types,
+            "match_count": len(matches),
+            "indicators": (
+                ["google_safe_browsing_match"]
+                if matched else []
+            ),
+            "findings": (
+                [{
+                    "type": "GOOGLE_SAFE_BROWSING_MATCH",
+                    "severity": "HIGH",
+                    "description": (
+                        "Google Safe Browsing reports this URL "
+                        "as matching an unsafe web resource list."
+                    ),
+                    "source": "Google Safe Browsing",
+                    "threat_types": threat_types,
+                }]
+                if matched else []
+            ),
+        }
+
+        _ti_cache_set(cache_key, result)
+        return result
+
+    except _ti_error.HTTPError as exc:
+        return {
+            "provider": "Google Safe Browsing",
+            "available": False,
+            "status": "http_error",
+            "http_status": exc.code,
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+    except Exception:
+        LOGGER.warning("Google Safe Browsing lookup failed")
+        return {
+            "provider": "Google Safe Browsing",
+            "available": False,
+            "status": "unavailable",
+            "threat_match": False,
+            "indicators": [],
+            "findings": [],
+        }
+
+
+def analyze_url_reputation(
+    url: str,
+    feed_path: str = DEFAULT_FEED_PATH,
+) -> Dict[str, Any]:
+    """
+    Local TRACEON analysis + optional URLhaus and
+    Google Safe Browsing enrichment.
+    """
+
+    # 1. Run existing local reputation engine.
+    result = _traceon_local_reputation(
+        url,
+        feed_path,
+    )
+
+    if not isinstance(result, dict):
+        return result
+
+    if not result.get("success"):
+        return result
+
+    normalized_url = result.get("normalized_url")
+
+    if not normalized_url:
+        return result
+
+    # Use the unredacted normalized URL only for provider lookup.
+    # The returned result will not expose it.
+    try:
+        lookup_url = normalize_url(url)
+    except Exception:
+        return result
+
+    # 2. Run both providers concurrently.
+    with _TIExecutor(max_workers=2) as executor:
+        urlhaus_future = executor.submit(
+            _ti_urlhaus_check,
+            lookup_url,
+        )
+
+        google_future = executor.submit(
+            _ti_google_safe_browsing_check,
+            lookup_url,
+        )
+
+        urlhaus = urlhaus_future.result()
+        google = google_future.result()
+
+    # 3. Add provider results without overwriting local modules.
+    modules = result.get("modules")
+
+    if not isinstance(modules, dict):
+        modules = {}
+
+    modules["urlhaus"] = urlhaus
+    modules["google_safe_browsing"] = google
+
+    result["modules"] = modules
+
+    # 4. Correlate provider findings.
+    external_matches = [
+        provider
+        for provider in (urlhaus, google)
+        if provider.get("threat_match") is True
+    ]
+
+    external_findings = []
+
+    for provider in (urlhaus, google):
+        external_findings.extend(
+            provider.get("findings", [])
+        )
+
+    result["external_intelligence"] = {
+        "mode": "HYBRID",
+        "providers": {
+            "urlhaus": {
+                "available": urlhaus.get("available"),
+                "status": urlhaus.get("status"),
+                "threat_match": urlhaus.get("threat_match"),
+            },
+            "google_safe_browsing": {
+                "available": google.get("available"),
+                "status": google.get("status"),
+                "threat_match": google.get("threat_match"),
+            },
+        },
+        "providers_checked": sum(
+            1
+            for provider in (urlhaus, google)
+            if provider.get("available")
+        ),
+        "confirmed_provider_matches": len(external_matches),
+        "threat_match": bool(external_matches),
+        "findings": external_findings,
+    }
+
+    # 5. Preserve local and external verdicts separately.
+    result["external_threat_match"] = bool(external_matches)
+
+    existing_findings = result.get("findings", [])
+
+    if not isinstance(existing_findings, list):
+        existing_findings = []
+
+    result["findings"] = _unique(
+        existing_findings + external_findings
+    )
+
+    existing_indicators = result.get("indicators", [])
+
+    if not isinstance(existing_indicators, list):
+        existing_indicators = []
+
+    external_indicators = (
+        urlhaus.get("indicators", [])
+        + google.get("indicators", [])
+    )
+
+    result["indicators"] = _unique(
+        existing_indicators + external_indicators
+    )
+
+    result["pattern_count"] = len(result["indicators"])
+
+    # Central analyzer owns final risk scoring.
+    # Preserve local reputation score and provider evidence.
+    local_score = int(result.get("risk_score") or 0)
+    final_score = local_score
+    final_level = result.get("risk_level", "UNKNOWN")
+
+    result["local_risk_score"] = local_score
+    result["external_risk_score"] = 0
+    result["risk_score"] = final_score
+    result["risk_level"] = final_level
+
+    if external_matches:
+        result["confidence"] = "HIGH"
+
+    result["risk_diagnostics"] = {
+        **(
+            result.get("risk_diagnostics", {})
+            if isinstance(result.get("risk_diagnostics"), dict)
+            else {}
+        ),
+        "local_risk_score": local_score,
+        "external_provider_matches": len(external_matches),
+        "external_provider_names": [
+            item["provider"]
+            for item in external_matches
+        ],
+        "final_risk_score": final_score,
+        "final_risk_level": final_level,
+        "external_api_influence": bool(external_matches),
+    }
+
+    result["analysis_note"] = (
+        "TRACEON local analysis was supplemented by URLhaus "
+        "and Google Safe Browsing. Provider matches are "
+        "supporting threat-intelligence evidence."
+    )
+
+    return _sanitize_output(result)
+
+
+# ============================================================
+# END URLHAUS + GOOGLE SAFE BROWSING INTEGRATION
 # ============================================================

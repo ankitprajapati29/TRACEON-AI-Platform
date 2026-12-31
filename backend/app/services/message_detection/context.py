@@ -480,7 +480,12 @@ def _is_instruction_negated(
         if negation_sentence != instruction_sentence:
             continue
 
-        if negation_end > instruction_start:
+        # Allow a negation phrase to overlap the instruction
+        # when it begins before the instruction.
+        if (
+            negation_end > instruction_start
+            and negation_start > instruction_start
+        ):
             continue
 
         negation_text = negation["matched_text"].casefold()
@@ -755,11 +760,13 @@ def analyze_context(message: str) -> dict[str, Any]:
     # Only a pure standalone warning can qualify for
     # the legacy global suppression signal.
     standalone_warning = (
-        has_negation
-        and not has_mixed_evidence
+        (has_negation or has_safety_warning)
         and not has_discussion
         and not has_quotes
-        and not has_active_instruction
+        and not (
+            has_active_instruction
+            and not has_safety_warning
+        )
     )
 
     if has_mixed_evidence:

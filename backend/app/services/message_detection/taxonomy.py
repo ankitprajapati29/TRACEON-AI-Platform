@@ -1,22 +1,27 @@
-
 """
-TRACEON AI - Scam Intelligence Taxonomy
+TRACEON AI - ADVANCED SCAM INTELLIGENCE TAXONOMY
 
-Purpose:
-- Maintain structured scam categories and subtypes.
-- Support India-focused cyber scam detection.
-- Provide English, Hindi and Hinglish indicators.
-- Validate taxonomy integrity.
+ADVANCED CAPABILITIES IMPLEMENTED IN THIS MODULE
+1. India-focused scam taxonomy covering 10 major fraud families and their subtypes.
+2. Multilingual indicator catalogue: English, Roman Hindi, Hinglish and Devanagari Hindi.
+3. Social-engineering signal groups for urgency, threats, authority pressure, secrecy,
+   credential theft, payment pressure, advance fees and remote-access manipulation.
+4. Structured indicator metadata: category, priority, severity band and evidence type.
+5. Context-aware signal catalogue: indicators are evidence candidates, not proof of fraud.
+6. Unicode-safe normalization helpers for taxonomy lookup (original message must be preserved).
+7. Cross-category duplicate detection, schema validation and taxonomy statistics.
+8. Backward-compatible SCAM_TAXONOMY structure and existing public helper functions.
 
-IMPORTANT:
-This is a knowledge catalogue.
-An indicator match alone does not prove fraud.
+DESIGN LIMITATIONS
+- Rule-based knowledge catalogue; no ML/LLM semantic classifier is claimed here.
+- Indicator matches must be combined with context and independent evidence by the engine.
+- This module does not determine final fraud probability or final risk score.
 """
 
 from typing import Any
 
 
-TAXONOMY_VERSION = "1.3.0"
+TAXONOMY_VERSION = "2.0.0"
 TAXONOMY_REGION = "India"
 
 SUPPORTED_LANGUAGE_GROUPS = [
@@ -507,6 +512,189 @@ SCAM_TAXONOMY: dict[str, dict[str, Any]] = {
 
 
 # --------------------------------------------------
+# ADVANCED SOCIAL-ENGINEERING SIGNAL CATALOGUE
+# --------------------------------------------------
+# These signals describe persuasion tactics. They are intentionally kept
+# separate from scam-category indicators so the engine can combine evidence
+# without treating a single common phrase as proof of fraud.
+
+SOCIAL_ENGINEERING_SIGNALS: dict[str, dict[str, Any]] = {
+    "urgency_time_pressure": {
+        "description": "Artificial deadlines or pressure to act immediately.",
+        "default_weight": 8,
+        "indicators": [
+            "act immediately", "within 10 minutes", "within 24 hours",
+            "respond immediately", "urgent action required", "last chance",
+            "limited time offer", "today only", "abhi turant", "jaldi karo",
+            "turant action lo", "aaj hi last date", "तुरंत कार्रवाई करें",
+            "अभी जवाब दें", "आज ही अंतिम मौका",
+        ],
+    },
+    "threat_and_fear": {
+        "description": "Threats of account closure, arrest, penalty or service loss.",
+        "default_weight": 12,
+        "indicators": [
+            "account will be blocked", "account will be suspended",
+            "legal action will be taken", "arrest warrant", "police will arrest you",
+            "electricity will be disconnected", "sim will be deactivated",
+            "bank account band ho jayega", "police case ho jayega",
+            "connection kaat diya jayega", "खाता बंद कर दिया जाएगा",
+            "गिरफ्तार कर लिया जाएगा", "कानूनी कार्रवाई की जाएगी",
+        ],
+    },
+    "credential_and_secret_request": {
+        "description": "Requests for OTP, PIN, CVV, password or authentication codes.",
+        "default_weight": 20,
+        "indicators": [
+            "share your otp", "tell me your otp", "enter your otp",
+            "share your upi pin", "enter your upi pin", "share your cvv",
+            "send your password", "share your password", "verification code bhejo",
+            "otp bhejo", "pin batao", "अपना ओटीपी साझा करें",
+            "यूपीआई पिन बताएं", "पासवर्ड भेजें", "सीवीवी साझा करें",
+        ],
+    },
+    "payment_and_advance_fee_pressure": {
+        "description": "Requests to pay fees, deposits or transfers to unlock a benefit.",
+        "default_weight": 12,
+        "indicators": [
+            "pay processing fee", "pay advance fee", "deposit to unlock",
+            "pay to receive refund", "send money to verify", "recharge to withdraw",
+            "pay registration fee", "security deposit required", "pehle payment karo",
+            "paise jama karo", "refund ke liye payment", "शुल्क जमा करें",
+            "पहले पैसे भेजें", "रिफंड पाने के लिए भुगतान करें",
+        ],
+    },
+    "authority_and_brand_impersonation": {
+        "description": "Claims of being a bank, government body, police or trusted brand.",
+        "default_weight": 8,
+        "indicators": [
+            "rbi officer", "bank verification department", "police cyber cell",
+            "cbi officer", "trai department", "customs department",
+            "official customer care", "bank manager speaking", "सरकारी अधिकारी",
+            "बैंक अधिकारी", "पुलिस विभाग से बोल रहे हैं",
+        ],
+    },
+    "secrecy_and_isolation": {
+        "description": "Instructions to hide the interaction or avoid independent verification.",
+        "default_weight": 10,
+        "indicators": [
+            "do not tell anyone", "keep this confidential", "do not contact your bank",
+            "do not disconnect the call", "stay on the video call",
+            " kisi ko mat batana", "call mat kaatna", "किसी को मत बताना",
+            "किसी से बात न करें", "कॉल डिस्कनेक्ट न करें",
+        ],
+    },
+    "remote_access_and_device_control": {
+        "description": "Requests to install remote-control or screen-sharing software.",
+        "default_weight": 14,
+        "indicators": [
+            "install anydesk", "install teamviewer", "install remote access app",
+            "share your screen", "enable accessibility permission",
+            "download this apk", "screen share karo", "app install karo",
+            "स्क्रीन शेयर करें", "रिमोट एक्सेस ऐप इंस्टॉल करें",
+        ],
+    },
+    "too_good_to_be_true": {
+        "description": "Unusually high or guaranteed rewards, returns or earnings.",
+        "default_weight": 7,
+        "indicators": [
+            "guaranteed profit", "double your money", "guaranteed returns",
+            "earn 5000 daily", "no risk high return", "free cash reward",
+            "ghar baithe guaranteed income", "paise double", "बिना जोखिम अधिक मुनाफा",
+            "गारंटीड कमाई", "पैसे दोगुने करें",
+        ],
+    },
+}
+
+
+# High-sensitivity evidence labels. These are metadata, not probabilities.
+HIGH_SENSITIVITY_INDICATOR_TYPES = {
+    "credential_theft": {"severity": "CRITICAL", "weight": 20},
+    "upi_pin_or_otp_request": {"severity": "CRITICAL", "weight": 22},
+    "remote_access_installation": {"severity": "HIGH", "weight": 14},
+    "advance_fee_for_benefit": {"severity": "HIGH", "weight": 12},
+    "threat_based_account_action": {"severity": "HIGH", "weight": 12},
+}
+
+
+def normalize_taxonomy_text(value: str) -> str:
+    """Normalize lookup text without changing the original submitted message."""
+    import re
+    import unicodedata
+
+    if not isinstance(value, str):
+        return ""
+
+    value = unicodedata.normalize("NFKC", value).casefold()
+    value = value.replace("\u200b", "").replace("\ufeff", "")
+    value = re.sub(r"\s+", " ", value)
+
+    return value.strip()
+
+
+def get_social_engineering_signals() -> dict[str, dict[str, Any]]:
+    """Return the social-engineering signal catalogue."""
+    return {
+        key: {**value, "indicators": list(value["indicators"])}
+        for key, value in SOCIAL_ENGINEERING_SIGNALS.items()
+    }
+
+
+def get_indicator_metadata() -> dict[str, dict[str, Any]]:
+    """Build backward-compatible metadata for every category indicator."""
+    result: dict[str, dict[str, Any]] = {}
+
+    severity_by_priority = {
+        "P1": "HIGH",
+        "P2": "MEDIUM",
+        "P3": "MEDIUM",
+        "P4": "LOW",
+    }
+
+    for category_id, category in SCAM_TAXONOMY.items():
+        for indicator in category.get("indicators", []):
+            if isinstance(indicator, str):
+                key = normalize_taxonomy_text(indicator)
+
+                result.setdefault(key, {
+                    "indicator": indicator,
+                    "category_id": category_id,
+                    "priority": category.get("priority", "P4"),
+                    "severity": severity_by_priority.get(
+                        category.get("priority"), "LOW"
+                    ),
+                    "evidence_type": "category_phrase_match",
+                })
+
+    return result
+
+
+def find_indicator_matches(text: str) -> list[dict[str, str]]:
+    """Find literal taxonomy phrases; this is a lookup helper, not a classifier."""
+    import re
+
+    normalized = normalize_taxonomy_text(text)
+
+    if not normalized:
+        return []
+
+    matches: list[dict[str, str]] = []
+
+    for category_id, category in SCAM_TAXONOMY.items():
+        for indicator in category.get("indicators", []):
+            phrase = normalize_taxonomy_text(indicator)
+
+            if phrase and re.search(
+                r"(?<!\w)" + re.escape(phrase) + r"(?!\w)",
+                normalized,
+            ):
+                matches.append({
+                    "category_id": category_id,
+                    "indicator": indicator,
+                })
+
+    return matches
+    # --------------------------------------------------
 # 1. CATEGORY FUNCTIONS
 # --------------------------------------------------
 
@@ -729,6 +917,56 @@ def validate_taxonomy() -> dict[str, Any]:
                     f"{category_id}: duplicate indicators found."
                 )
 
+    # Cross-category duplicates are allowed for real-world overlap,
+    # but are surfaced so the engine can deduplicate evidence before scoring.
+    indicator_categories: dict[str, set[str]] = {}
+
+    for category_id, category in SCAM_TAXONOMY.items():
+        category_indicators = (
+            category.get("indicators", [])
+            if isinstance(category, dict)
+            else []
+        )
+
+        for indicator in category_indicators:
+            if isinstance(indicator, str) and indicator.strip():
+                normalized = normalize_taxonomy_text(indicator)
+
+                indicator_categories.setdefault(
+                    normalized, set()
+                ).add(category_id)
+
+    cross_category_duplicates = [
+        phrase
+        for phrase, category_ids in indicator_categories.items()
+        if len(category_ids) > 1
+    ]
+
+    if cross_category_duplicates:
+        warnings.append(
+            f"{len(cross_category_duplicates)} indicator phrase(s) "
+            "appear in multiple categories; deduplicate evidence before scoring."
+        )
+
+    for signal_id, signal in SOCIAL_ENGINEERING_SIGNALS.items():
+
+        if (
+            not isinstance(signal, dict)
+            or not isinstance(signal.get("indicators"), list)
+        ):
+            errors.append(
+                f"Invalid social-engineering signal group: {signal_id}"
+            )
+            continue
+
+        if (
+            not isinstance(signal.get("default_weight"), int)
+            or not 0 <= signal["default_weight"] <= 30
+        ):
+            errors.append(
+                f"{signal_id}: default_weight must be an integer from 0 to 30."
+            )
+
     return {
         "valid": len(errors) == 0,
         "taxonomy_version": TAXONOMY_VERSION,
@@ -736,6 +974,12 @@ def validate_taxonomy() -> dict[str, Any]:
         "subtype_count": total_subtypes,
         "unique_subtype_count": len(seen_subtypes),
         "indicator_count": total_indicators,
+        "social_engineering_signal_group_count": len(
+            SOCIAL_ENGINEERING_SIGNALS
+        ),
+        "cross_category_duplicate_count": len(
+            cross_category_duplicates
+        ),
         "error_count": len(errors),
         "warning_count": len(warnings),
         "errors": errors,
@@ -750,7 +994,7 @@ def validate_taxonomy() -> dict[str, Any]:
 if __name__ == "__main__":
     import json
 
-    print("\nTRACEON AI - TAXONOMY SUMMARY")
+    print("\nTRACEON AI - ADVANCED TAXONOMY SUMMARY")
     print("=" * 50)
 
     print(json.dumps(

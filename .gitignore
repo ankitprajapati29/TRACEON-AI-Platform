@@ -24,3 +24,27 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Environment secrets
+.env.*
+!.env.example
+backend/.env
+frontend/.env.local
+
+# Backup files
+*.bak
+*.backup*
+*.bak-*
+*.before-*
+*.pre-*
+
+# Runtime logs and temporary files
+*.log
+backend/security/url_analyzer/.virustotal_*.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local runtime data

@@ -1,4 +1,4 @@
-﻿
+
 """
 TRACEON AI
 Unified Message + URL Cyber Fraud Intelligence Engine
@@ -584,6 +584,7 @@ def detect_candidate_categories(
     if not isinstance(SCAM_TAXONOMY, dict):
         return {
             "candidate_categories": [],
+            "candidate_category_count": 0,
             "total_categories_matched": 0,
             "detection_suppressed": False
         }
@@ -627,6 +628,7 @@ def detect_candidate_categories(
 
     return {
         "candidate_categories": candidates,
+        "candidate_category_count": len(candidates),
         "total_categories_matched": len(candidates),
         "detection_suppressed": suppressed,
         "suppression_reason": (
@@ -1432,6 +1434,12 @@ def analyze_message_intelligence(
         "risk_score": final_score,
         "risk_level": final_level,
 
+        # Backward-compatible risk assessment.
+        "risk_assessment": {
+            "risk_score": final_score,
+            "risk_level": final_level
+        },
+
         # Risk breakdown.
         "message_risk_score": message_risk.get(
             "risk_score", 0
@@ -1449,6 +1457,9 @@ def analyze_message_intelligence(
 
         # Message intelligence.
         "context_analysis": context,
+
+        # Backward-compatible context alias.
+        "context": context,
         "category_analysis": category_analysis,
 
         # URL intelligence.
