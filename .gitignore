@@ -48,3 +48,7 @@ __pycache__/
 .pytest_cache/
 
 # Local runtime data
+
+# Local audit and patch artifacts
+backend/traceon_detection_audit.json
+patch_message_parallel.py
